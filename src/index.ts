@@ -164,8 +164,23 @@ const OAUTH_SCOPES = ["camera", "presence", "camerapro", "cameraextnoc2"].flatMa
   `access_${family}`,
 ]);
 const REFRESH_MARGIN_S = 300;
-const DEFAULT_POLL_INTERVAL_S = 60;
-const MIN_POLL_INTERVAL_S = 30;
+// From 1 March 2027 Netatmo allows 100 calls per user per hour, maybe shared
+// by all the applications of an account. Three reads at three paces take about 55 of them,
+// whatever the number of cameras (R15).
+const DEFAULT_POLL_INTERVAL_S = 90; // detections
+const MIN_POLL_INTERVAL_S = 90;
+/** A state read is due at the first poll after this: 4 min 30 s by default. */
+const STATUS_INTERVAL_MS = 4 * 60_000;
+/** Names and list of the cameras. */
+const HOMES_INTERVAL_MS = 60 * 60_000;
+/** The list is not urgent: after a failure it waits, to spare calls in an outage. */
+const HOMES_RETRY_MS = 10 * 60_000;
+/** Netatmo counts over an hour and does not say when calls are accepted again. */
+const LIMIT_PAUSE_MS = 15 * 60_000;
+/** Too many calls at once: a shorter matter, unless Netatmo gives a delay. */
+const BURST_PAUSE_MS = 60_000;
+/** Netatmo's error code for the hourly limit, sent with HTTP 403. */
+const LIMIT_ERROR_CODE = 26;
 // Netatmo answers 503 now and then and recovers by the next poll. Measured in
 // time and not in polls, because the polling interval is a user setting.
 const POLL_ALARM_AFTER_MS = 10 * 60_000;
@@ -233,7 +248,17 @@ function mapCameraToDiscovered(mod: NetatmoModule): DiscoveredDevice {
 // OAuth + API bridge
 // ============================================================
 
+/** Netatmo refuses further calls for a while. */
+class NetatmoLimitError extends Error {
+  constructor(readonly until: number) {
+    const minutes = Math.max(1, Math.ceil((until - Date.now()) / 60_000));
+    super(`Netatmo's call limit is reached, next try in ${minutes} min`);
+  }
+}
+
 class NetatmoBridge {
+  /** No read is sent before this time, once Netatmo has reported its limit. */
+  private pausedUntil = 0;
   private logger: Logger;
   private clientId: string;
   private clientSecret: string;
@@ -274,6 +299,30 @@ class NetatmoBridge {
     this.accessToken = null;
   }
 
+  /** The error to report while the calls are paused, null otherwise. */
+  get limit(): NetatmoLimitError | null {
+    return Date.now() < this.pausedUntil ? new NetatmoLimitError(this.pausedUntil) : null;
+  }
+
+  /** The error of a refused call. Pauses the reads when it is the call limit (R16). */
+  private async failure(endpoint: string, res: Response): Promise<Error> {
+    const text = await res.text();
+    let code: unknown;
+    try {
+      code = (JSON.parse(text) as { error?: { code?: unknown } }).error?.code;
+    } catch {
+      /* not JSON: a plain failure */
+    }
+    if (code !== LIMIT_ERROR_CODE && res.status !== 429) {
+      return new Error(`API ${endpoint} failed (${res.status}): ${text}`);
+    }
+    const asked = Number(res.headers.get("Retry-After")) * 1000;
+    const pause = asked > 0 ? asked : code === LIMIT_ERROR_CODE ? LIMIT_PAUSE_MS : BURST_PAUSE_MS;
+    this.pausedUntil = Date.now() + pause;
+    this.logger.warn({ endpoint, status: res.status, pauseMs: pause }, "Netatmo call limit reached, reads paused");
+    return new NetatmoLimitError(this.pausedUntil);
+  }
+
   async getHomesData(): Promise<{ body: { homes: NetatmoHome[] } }> {
     return this.apiPost("/api/homesdata", {});
   }
@@ -301,10 +350,7 @@ class NetatmoBridge {
       },
       body: JSON.stringify({ home: { id: homeId, modules: [{ id: moduleId, ...patch }] } }),
     });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`setstate failed (${res.status}): ${text}`);
-    }
+    if (!res.ok) throw await this.failure("/api/setstate", res);
     const data = (await res.json()) as {
       body?: { errors?: { id: string; command: string; code: number; message: string }[] };
     };
@@ -312,15 +358,13 @@ class NetatmoBridge {
     if (refusal) throw new Error(`Netatmo refused the order: ${refusal.message} (code ${refusal.code})`);
   }
 
-  /** Netatmo's `getevents` returns recent events of the whole home, not
-   * only of `device_id`, so the caller keeps those of its camera. There is
-   * no server-side "since" filter (unlike `geteventsuntil`'s `event_id`
-   * cursor) — de-duplication against previously-seen ids happens
-   * client-side in the caller via `newEvents()`. */
-  async getEvents(homeId: string, deviceId: string): Promise<NetatmoTopEvent[]> {
+  /** The recent events of the whole home, in one call whatever the number of
+   * cameras: Netatmo answers with the same list when asked for one of them.
+   * There is no server-side "since" filter (unlike `geteventsuntil`'s
+   * `event_id` cursor), so the caller drops the ids it has already seen. */
+  async getEvents(homeId: string): Promise<NetatmoTopEvent[]> {
     const res = await this.apiPost<{ body: { home: { events: NetatmoTopEvent[] } } }>("/api/getevents", {
       home_id: homeId,
-      device_id: deviceId,
     });
     return res.body?.home?.events ?? [];
   }
@@ -453,6 +497,7 @@ class NetatmoBridge {
   }
 
   private async apiPost<T>(endpoint: string, params: Record<string, unknown>): Promise<T> {
+    if (this.limit) throw this.limit;
     if (this.accessToken && this.tokenExpiresAt > 0 && Date.now() > this.tokenExpiresAt - 60_000) {
       await this.doRefreshToken();
     }
@@ -468,10 +513,7 @@ class NetatmoBridge {
       },
       body: body.toString(),
     });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`API ${endpoint} failed (${res.status}): ${text}`);
-    }
+    if (!res.ok) throw await this.failure(endpoint, res);
     return (await res.json()) as T;
   }
 
@@ -509,6 +551,9 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
   private urlRefreshInterval: ReturnType<typeof setInterval> | null = null;
   private lastPollAt: string | null = null;
   private polling = false;
+  /** When the list of cameras is due again, and when their state was last read. */
+  private homesDueAt = 0;
+  private statusReadAt = 0;
   // `homestatus` reads are numbered: an answer older than the one already
   // published is dropped, or a slow poll would undo what an order just read.
   private statusAsked = 0;
@@ -623,6 +668,8 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
       this.logger.info({ homeId: this.homeId, homeName: homes[0].name }, "Using Netatmo home");
 
       this.seenEventIds.clear();
+      this.discoverCameras(homes);
+      this.statusReadAt = 0;
       await this.poll();
 
       const offset = options?.pollOffset ?? 0;
@@ -643,7 +690,7 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
     } catch (err) {
       this.status = "error";
       this.logger.error({ err } as Record<string, unknown>, "Failed to start Netatmo Camera");
-      this.scheduleRetry();
+      this.scheduleRetry(err instanceof NetatmoLimitError ? err.until - Date.now() : 0);
     }
   }
 
@@ -761,12 +808,14 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
     }
     if (!current()) return;
     this.orderWaits.delete(waitKey);
+    this.statusReadAt = 0; // the next poll reads the states, without waiting for their turn
     this.logger.warn({ moduleId, key, wanted, afterMs: Date.now() - sentAt }, "Order accepted but not applied yet");
   }
 
   async refresh(): Promise<void> {
     if (!this.bridge || this.status !== "connected") throw new Error("Not connected");
-    await this.poll();
+    if (this.bridge.limit) throw this.bridge.limit;
+    await this.poll(true);
   }
 
   getPollingInfo(): { lastPollAt: string; intervalMs: number } | null {
@@ -778,26 +827,45 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
   // Polling
   // ============================================================
 
-  private async poll(): Promise<void> {
+  /** Reads the detections, and at a slower pace the states and the list of
+   * cameras (R15). `all` reads everything now. */
+  private async poll(all = false): Promise<void> {
     const bridge = this.bridge;
-    if (this.polling || !bridge) return;
+    // While the calls are paused, nothing is tried, so nothing fails either.
+    if (this.polling || !bridge || bridge.limit) return;
     this.polling = true;
 
     try {
-      this.lastPollAt = new Date().toISOString();
+      const now = Date.now();
+      this.lastPollAt = new Date(now).toISOString();
 
-      await this.discoverCameras();
-      await this.pollCameraStatus().catch((err) =>
-        this.logger.warn({ err } as Record<string, unknown>, "Camera status poll failed"),
-      );
-      await this.pollEvents().catch((err) =>
-        this.logger.warn({ err } as Record<string, unknown>, "Event poll failed"),
-      );
+      const reads: [string, () => Promise<unknown>][] = [["events", () => this.pollEvents()]];
+      if (all || now - this.statusReadAt >= STATUS_INTERVAL_MS) {
+        reads.unshift(["states", () => this.pollCameraStatus()]);
+      }
+      if (all || now >= this.homesDueAt) {
+        this.homesDueAt = now + HOMES_RETRY_MS;
+        reads.unshift(["cameras", async () => this.discoverCameras((await bridge.getHomesData()).body.homes)]);
+      }
 
+      const failures: { read: string; err: unknown }[] = [];
+      let answered = false;
+      for (const [read, run] of reads) {
+        try {
+          await run();
+          answered = true;
+        } catch (err) {
+          failures.push({ read, err });
+        }
+        // A poll cut short by a stop or a restart says nothing about Netatmo.
+        if (this.bridge !== bridge) return;
+        if (bridge.limit) break;
+      }
+
+      // One read refused on its own is not an outage.
+      if (!answered) return this.onPollFailure(failures[0].err);
+      for (const { read, err } of failures) this.logger.warn({ err, read }, "Netatmo read failed");
       this.onPollSuccess();
-    } catch (err) {
-      // A poll cut short by a stop or a restart says nothing about Netatmo.
-      if (this.bridge === bridge) this.onPollFailure(err);
     } finally {
       this.polling = false;
     }
@@ -841,9 +909,8 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
     });
   }
 
-  private async discoverCameras(): Promise<void> {
-    const homesData = await this.bridge!.getHomesData();
-    const home = homesData.body.homes.find((h) => h.id === this.homeId);
+  private discoverCameras(homes: NetatmoHome[]): void {
+    const home = homes.find((h) => h.id === this.homeId);
     if (!home) throw new Error(`Home ${this.homeId} not found`);
 
     const activeIds = new Set<string>();
@@ -860,6 +927,7 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
     }
 
     this.deviceManager.removeStaleDevices(INTEGRATION_ID, activeIds);
+    this.homesDueAt = Date.now() + HOMES_INTERVAL_MS;
   }
 
   /** Publishes the state of the cameras, and returns what Netatmo answered. */
@@ -869,6 +937,7 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
     const modules = status.body.home.modules;
     if (asked < this.statusPublished) return modules;
     this.statusPublished = asked;
+    this.statusReadAt = Date.now();
 
     const cameras = modules.flatMap((mod) => {
       if (!isSupportedCameraType(mod.type)) return [];
@@ -892,15 +961,8 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
   }
 
   private async pollEvents(): Promise<void> {
+    const topEvents = await this.bridge!.getEvents(this.homeId);
     for (const [friendlyName, moduleId] of this.cameraModuleIds) {
-      let topEvents: NetatmoTopEvent[];
-      try {
-        topEvents = await this.bridge!.getEvents(this.homeId, moduleId);
-      } catch (err) {
-        this.logger.warn({ err, camera: friendlyName }, "Event poll failed for a camera");
-        continue;
-      }
-
       const flat = detectionsOf(topEvents, moduleId);
 
       // Sowel dates a value from its arrival, so a detection made before the
@@ -935,10 +997,10 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
   // Retry + helpers
   // ============================================================
 
-  private scheduleRetry(): void {
+  private scheduleRetry(minDelayMs = 0): void {
     this.cancelRetry();
     this.retryCount++;
-    const delaySec = Math.min(30 * Math.pow(2, this.retryCount - 1), 600);
+    const delaySec = Math.max(Math.min(30 * Math.pow(2, this.retryCount - 1), 600), Math.ceil(minDelayMs / 1000));
     this.logger.warn({ retryCount: this.retryCount, delaySec }, "Scheduling retry");
     this.retryTimeout = setTimeout(() => {
       this.retryTimeout = null;

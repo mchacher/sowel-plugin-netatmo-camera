@@ -297,27 +297,147 @@ describe("detections", () => {
     expect(data.get("Garage")).not.toHaveProperty("detection");
   });
 
-  it("keeps reading the other cameras when events are refused for one", async () => {
-    answers["/api/getevents"] = (body) =>
-      new URLSearchParams(body).get("device_id") === "m-noc"
-        ? json({ error: { code: 13 } }, 403)
-        : json({ body: { home: { events } } });
+  it("still reads the states when the events are refused", async () => {
+    answers["/api/getevents"] = () => json({ error: { code: 13 } }, 403);
     await plugin.start();
-    events = [
-      outdoor("a", "m-noc", "human", 5),
-      { id: "b", type: "movement", time: 5, module_id: "m-npc" },
-    ];
+    expect(data.get("Garage")).toMatchObject({ monitoring: true });
+    expect(plugin.getStatus()).toBe("connected");
+  });
+});
+
+describe("number of calls (R15, R16)", () => {
+  const MIN = 60_000;
+  const calls = (path?: string) =>
+    requests.filter((r) => (path ? r.url.endsWith(`/api/${path}`) : r.url.includes("/api/"))).length;
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  /** Half a minute at a time, each poll ending before the next. */
+  const pass = async (minutes: number) => {
+    for (let i = 0; i < minutes * 2; i++) {
+      await vi.advanceTimersByTimeAsync(MIN / 2);
+      await settle();
+    }
+  };
+  const limited = () => json({ error: { code: 26, message: "User usage reached" } }, 403);
+  const alarms = () => emitted.filter((e) => e.type.startsWith("system.alarm."));
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+  });
+  afterEach(() => void vi.useRealTimers());
+
+  it("starts with one call of each kind", async () => {
+    await plugin.start();
+    expect([calls("homesdata"), calls("homestatus"), calls("getevents"), calls()]).toEqual([1, 1, 1, 3]);
+  });
+
+  it("makes about 55 calls an hour with three cameras", async () => {
+    await plugin.start();
+    requests = [];
+    await pass(60);
+    expect(calls("getevents")).toBe(40);
+    expect(calls("homestatus")).toBe(13);
+    expect(calls("homesdata")).toBe(1);
+    expect(calls()).toBe(54);
+  });
+
+  it("does not poll faster because of an interval saved with an earlier version", async () => {
+    settings.set(`${PREFIX}polling_interval`, "30");
+    await plugin.start();
+    requests = [];
+    await pass(60);
+    expect(calls()).toBe(54);
+  });
+
+  it("stays under 100 calls an hour while Netatmo answers nothing", async () => {
+    await plugin.start();
+    for (const path of ["homesdata", "homestatus", "getevents"]) {
+      answers[`/api/${path}`] = () => json({ error: { code: 27 } }, 503);
+    }
+    await pass(60);
+    requests = [];
+    await pass(60);
+    expect(calls()).toBeLessThan(100);
+  });
+
+  it("reads everything on a manual refresh", async () => {
+    await plugin.start();
+    requests = [];
     await plugin.refresh?.();
-    expect(data.get("Portail")).not.toHaveProperty("detection");
-    expect(data.get("Salon")).toMatchObject({ detection: "movement" });
+    expect([calls("homesdata"), calls("homestatus"), calls("getevents")]).toEqual([1, 1, 1]);
+  });
+
+  it("reads the states at the next poll when an order was not seen applied", async () => {
+    await plugin.start();
+    const salon = { id: "1", integrationId: "netatmo_camera", sourceDeviceId: "Salon", name: "Salon" };
+    await plugin.executeOrder(salon, "monitoring", true); // the fake camera stays off
+    await pass(1);
+    requests = [];
+    await pass(0.5);
+    expect(calls("homestatus")).toBe(1);
+  });
+
+  it("stops reading for 15 minutes when the limit is reached, then goes on without an alarm", async () => {
+    await plugin.start();
+    answers["/api/getevents"] = limited;
+    requests = [];
+    await pass(1.5);
+    expect(calls()).toBe(1);
+    await expect(plugin.refresh!()).rejects.toThrow("call limit is reached, next try in 15 min");
+    delete answers["/api/getevents"];
+    await pass(14.5);
+    expect(calls()).toBe(1);
+    await pass(1.5);
+    expect(calls()).toBeGreaterThan(1);
+    expect(alarms()).toEqual([]);
+  });
+
+  it("raises the alarm when the limit is still reached after the pause", async () => {
+    await plugin.start();
+    for (const path of ["homesdata", "homestatus", "getevents"]) answers[`/api/${path}`] = limited;
+    await pass(20);
+    expect(alarms()).toHaveLength(1);
+    expect(alarms()[0]).toMatchObject({ message: expect.stringContaining("call limit") });
+  });
+
+  it("waits the time Netatmo asks for on a 429", async () => {
+    await plugin.start();
+    answers["/api/getevents"] = () =>
+      new Response(JSON.stringify({ error: { code: 11 } }), { status: 429, headers: { "Retry-After": "240" } });
+    requests = [];
+    await pass(5);
+    expect(calls()).toBe(1);
+    await pass(1);
+    expect(calls()).toBeGreaterThan(1);
+  });
+
+  it("still sends an order during the pause", async () => {
+    await plugin.start();
+    answers["/api/getevents"] = limited;
+    await pass(1.5);
+    const salon = { id: "1", integrationId: "netatmo_camera", sourceDeviceId: "Salon", name: "Salon" };
+    await plugin.executeOrder(salon, "monitoring", true);
+    expect(calls("setstate")).toBe(1);
+  });
+
+  it("waits for the end of the pause to start again when the limit stops the start", async () => {
+    answers["/api/homesdata"] = limited;
+    await plugin.start();
+    requests = [];
+    await pass(14.5);
+    expect(calls()).toBe(0);
+    delete answers["/api/homesdata"];
+    await pass(1);
+    expect(plugin.getStatus()).toBe("connected");
   });
 });
 
 describe("poll alarm", () => {
   const MIN = 60_000;
-  const down = (status = 503) =>
-    void (answers["/api/homesdata"] = () => json({ error: { code: 27 } }, status));
-  const up = () => void delete answers["/api/homesdata"];
+  const PATHS = ["/api/homesdata", "/api/homestatus", "/api/getevents"];
+  const down = (status = 503) => {
+    for (const path of PATHS) answers[path] = () => json({ error: { code: 27 } }, status);
+  };
+  const up = () => PATHS.forEach((path) => delete answers[path]);
   const alarms = () =>
     emitted.filter((e) => e.type.startsWith("system.alarm.")).map((e) => `${e.type} ${e.alarmId}`);
   const RAISED = "system.alarm.raised poll-fail:netatmo_camera";
@@ -342,7 +462,7 @@ describe("poll alarm", () => {
   it("says nothing of a single failed poll", async () => {
     await plugin.start();
     down();
-    await pass(1);
+    await pass(2);
     expect(plugin.getStatus()).toBe("connected");
     expect(levels).toContain("warn");
     expect(levels).not.toContain("error");
@@ -355,7 +475,7 @@ describe("poll alarm", () => {
   it("raises one alarm after 10 minutes of failures, and resolves it once", async () => {
     await plugin.start();
     down();
-    await pass(10); // the first failure is at minute 1, so 9 minutes of them
+    await pass(11); // one poll every 90 s: the first failure is at 1:30, the last at 10:30
     expect(alarms()).toEqual([]);
     expect(plugin.getStatus()).toBe("connected");
 
@@ -386,9 +506,9 @@ describe("poll alarm", () => {
     down();
     await pass(9);
     up();
-    await pass(1);
+    await pass(3);
     down();
-    await pass(10);
+    await pass(11);
     expect(alarms()).toEqual([]);
     await pass(1);
     expect(alarms()).toEqual([RAISED]);
@@ -417,7 +537,7 @@ describe("poll alarm", () => {
   it("treats a refused access like any other failure", async () => {
     await plugin.start();
     down(403);
-    await pass(10);
+    await pass(11);
     expect(alarms()).toEqual([]);
     await pass(1);
     expect(alarms()).toEqual([RAISED]);
@@ -438,7 +558,7 @@ describe("poll alarm", () => {
   it("closes an open alarm at the first good poll after a restart", async () => {
     await plugin.start();
     down();
-    await pass(11);
+    await pass(12);
     await plugin.stop();
     await plugin.start(); // still down: the plugin tries to start again by itself
     expect(alarms()).toEqual([RAISED]);

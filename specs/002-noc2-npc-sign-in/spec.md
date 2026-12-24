@@ -45,7 +45,7 @@ Two `NOC2` (firmware 2003000) and one `NPC` (firmware 1999002).
 - **R5** The refresh token in the settings is the reference. The token file only saves an access token for the refresh token it was issued with, so a new sign-in or a token typed by hand is never overridden by the file. The file is readable by its owner only.
 - **R6** The plugin is configured with a client id, a client secret and a refresh token, as in 1.0.0. The refresh token is no longer a field to fill in by hand: signing in fills it.
 - **R7** A detection is read from the event's subevents, or from the event itself when it has none and its type is a detection. The second form is what the indoor models are documented to send; it was not observed.
-- **R8** An event request refused for one camera is logged and does not stop the others.
+- **R8** An event request refused for one camera is logged and does not stop the others. (Replaced by spec 003: one request covers the home.)
 - **R9** No media address, token or code is logged. A `vpn_url` gives the picture to anyone who has it.
 - **R10** A detection goes to the camera that made it. `getevents` is asked for one camera with `device_id`, but its answer covers the whole home, so each event is matched on its `module_id`, as pyatmo does. An event without a `module_id` is ignored. (1.1.1: on the first real installation with three cameras, all of them showed the same detection at the same instant. The raw answer was not captured.)
 - **R11** The first read after a start only notes the events already there. Sowel dates a value from its arrival, so an old detection would look like it just happened. A detection made while the plugin is stopped is therefore not reported.

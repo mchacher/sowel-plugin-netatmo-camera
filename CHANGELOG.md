@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.0 (not released)
+## 1.1.0 (2026-12-24)
 
 - Outdoor Camera Original (`NOC2`): picture, monitoring, spot light, detections.
 - Indoor Camera Advance (`NPC`): picture, monitoring, detections.

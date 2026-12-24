@@ -49,6 +49,7 @@ Two `NOC2` (firmware 2003000) and one `NPC` (firmware 1999002).
 - **R9** No media address, token or code is logged. A `vpn_url` gives the picture to anyone who has it.
 - **R10** A detection goes to the camera that made it. `getevents` is asked for one camera with `device_id`, but its answer covers the whole home, so each event is matched on its `module_id`, as pyatmo does. An event without a `module_id` is ignored. (1.1.1: on the first real installation with three cameras, all of them showed the same detection at the same instant. The raw answer was not captured.)
 - **R11** The first read after a start only notes the events already there. Sowel dates a value from its arrival, so an old detection would look like it just happened. A detection made while the plugin is stopped is therefore not reported.
+- **R12** The poll alarm is raised, and the status turns to `error`, only after 10 minutes of failures in a row and at least two polls. One success ends the run. The time counts, not the number of polls, because the interval is a setting. An expired or revoked sign-in follows the same rule. (1.1.2: Netatmo answered 503 for a single poll several times an hour, and each one raised and closed an alarm.)
 
 ## Acceptance criteria
 
@@ -62,3 +63,4 @@ Two `NOC2` (firmware 2003000) and one `NPC` (firmware 1999002).
 - [ ] AC8 On a real `NOC2`: monitoring and floodlight orders.
 - [x] AC9 With several cameras, a detection shows on its own camera only, and none is replayed at start (tests).
 - [ ] AC10 The same on a real installation.
+- [x] AC11 A short outage raises no alarm; one longer than 10 minutes raises one alarm, closed at the first success (tests).

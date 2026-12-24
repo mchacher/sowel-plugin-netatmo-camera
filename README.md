@@ -32,6 +32,10 @@ Do not use the token generator of dev.netatmo.com: it does not offer the permiss
 
 A Presence keeps working with no change. To add a `NOC2` or an `NPC`, fill in the redirect URI and sign in again.
 
+## When Netatmo does not answer
+
+Netatmo's service is sometimes unavailable for a minute or so. The plugin tries again at the next poll and says nothing. After 10 minutes of failures in a row (at least two polls), Sowel raises an alarm and shows the plugin in error. The alarm closes by itself when Netatmo answers again.
+
 ## Privacy
 
 Netatmo gives each camera a private address. Anyone who has it can see the picture, without a password. The plugin never logs it. Do not share it, for example in a screenshot of a device's data.

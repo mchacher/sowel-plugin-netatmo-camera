@@ -9,7 +9,7 @@ const RELAY = "https://relay.invalid";
 
 interface Discovered {
   friendlyName: string;
-  data: { key: string }[];
+  data: { key: string; enumValues?: string[] }[];
   orders: { key: string }[];
 }
 
@@ -132,6 +132,14 @@ describe("cameras", () => {
     expect(keys(discovered.get("Garage")?.orders)).toEqual(["light_mode", "monitoring"]);
     expect(keys(discovered.get("Salon")?.data)).toEqual(["detection", "monitoring", "snapshot_url"]);
     expect(keys(discovered.get("Salon")?.orders)).toEqual(["monitoring"]);
+  });
+
+  it("says what each model can detect", async () => {
+    await plugin.start();
+    const kinds = (name: string) => discovered.get(name)?.data.find((d) => d.key === "detection")?.enumValues;
+    expect(kinds("Garage")).toEqual(["human", "animal", "vehicle"]);
+    expect(kinds("Portail")).toEqual(["human", "animal", "vehicle"]);
+    expect(kinds("Salon")).toEqual(["human", "animal"]);
   });
 
   it("uses the LAN for a Presence, and always the relay for the newer models", async () => {

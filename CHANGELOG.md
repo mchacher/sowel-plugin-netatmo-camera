@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1 (2026-12-24)
+
+- Each camera says what it can detect: persons, animals and vehicles outdoors, persons and animals for the Indoor Camera Advance. From Sowel 1.106.0 the page of the camera offers these to choose what notifies.
+
 ## 1.2.0 (2026-12-24)
 
 - Far fewer calls to Netatmo: about 55 an hour whatever the number of cameras, against 300 with three cameras. From 1 March 2027 Netatmo allows 100 an hour per user.

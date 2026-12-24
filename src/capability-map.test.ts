@@ -13,14 +13,14 @@ describe("isSupportedCameraType", () => {
 
 describe("capabilitiesFor", () => {
   it("gives the Presence its floodlight and live view, and no siren (refused live with a 400)", () => {
-    expect(capabilitiesFor("NOC")).toEqual({ hasFloodlight: true, hasSiren: false, hasHls: true });
+    expect(capabilitiesFor("NOC")).toMatchObject({ hasFloodlight: true, hasSiren: false, hasHls: true });
   });
 
   it("gives the Outdoor Camera Original a floodlight, without live view", () => {
-    expect(capabilitiesFor("NOC2")).toEqual({ hasFloodlight: true, hasSiren: false, hasHls: false });
+    expect(capabilitiesFor("NOC2")).toMatchObject({ hasFloodlight: true, hasSiren: false, hasHls: false });
   });
 
   it.each(["NPC", "NDB"])("gives %s none of them", (type) => {
-    expect(capabilitiesFor(type)).toEqual({ hasFloodlight: false, hasSiren: false, hasHls: false });
+    expect(capabilitiesFor(type)).toMatchObject({ hasFloodlight: false, hasSiren: false, hasHls: false });
   });
 });

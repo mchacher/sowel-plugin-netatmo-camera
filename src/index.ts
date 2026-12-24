@@ -208,7 +208,7 @@ function mapCameraToDiscovered(mod: NetatmoModule): DiscoveredDevice {
   const data: DiscoveredDevice["data"] = [
     { key: "snapshot_url", type: "text", category: "camera_snapshot_url" },
     { key: "monitoring", type: "boolean", category: "camera_monitoring" },
-    { key: "detection", type: "text", category: "camera_detection" },
+    { key: "detection", type: "text", category: "camera_detection", enumValues: [...caps.detects] },
   ];
   if (caps.hasHls) {
     data.push({ key: "stream_url", type: "text", category: "camera_stream_url", unit: "hls" });

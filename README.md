@@ -32,6 +32,18 @@ Do not use the token generator of dev.netatmo.com: it does not offer the permiss
 
 A Presence keeps working with no change. To add a `NOC2` or an `NPC`, fill in the redirect URI and sign in again.
 
+## How often Netatmo is read
+
+From 1 March 2027 Netatmo allows 100 calls per hour and per user. The plugin makes about 55, whatever the number of cameras:
+
+| What                                     | How often                                                 |
+| ---------------------------------------- | --------------------------------------------------------- |
+| Detections                               | every 90 seconds, or the polling interval if it is longer |
+| Monitoring, spot light, picture address  | about every 5 minutes, and right after an order           |
+| Names and list of the cameras            | every hour                                                |
+
+A new or renamed camera shows within the hour, or at once with the refresh button of the integration. If Netatmo reports that the limit is reached, the plugin stops reading for 15 minutes, or for the time Netatmo asks. Orders are still sent.
+
 ## When Netatmo does not answer
 
 Netatmo's service is sometimes unavailable for a minute or so. The plugin tries again at the next poll and says nothing. After 10 minutes of failures in a row (at least two polls), Sowel raises an alarm and shows the plugin in error. The alarm closes by itself when Netatmo answers again.

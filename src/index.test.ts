@@ -162,6 +162,93 @@ describe("cameras", () => {
   });
 });
 
+describe("after an order (R13, R14)", () => {
+  const salon = { id: "1", integrationId: "netatmo_camera", sourceDeviceId: "Salon", name: "Salon" };
+  const reads = () => requests.filter((r) => r.url.endsWith("/api/homestatus")).length;
+  const status = (monitoring: string) =>
+    json({ body: { home: { id: "home", modules: [{ id: "m-npc", type: "NPC", monitoring }] } } });
+  const monitoring = () => data.get("Salon")?.monitoring;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    await plugin.start();
+    requests = [];
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("reads the state at once, and stops there when it is the one asked", async () => {
+    answers["/api/homestatus"] = () => status("on");
+    await plugin.executeOrder(salon, "monitoring", true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(monitoring()).toBe(true);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(reads()).toBe(1);
+  });
+
+  it("reads again while Netatmo still answers the former state, or fails", async () => {
+    const replies = [() => status("off"), () => json({}, 503), () => status("on")];
+    answers["/api/homestatus"] = () => (replies.shift() ?? (() => status("on")))();
+    await plugin.executeOrder(salon, "monitoring", true);
+    await vi.advanceTimersByTimeAsync(2_900);
+    expect(monitoring()).toBe(false);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(monitoring()).toBe(true);
+    expect(reads()).toBe(3);
+  });
+
+  it("gives up after 15 s, with the state the camera reports", async () => {
+    answers["/api/homestatus"] = () => status("off");
+    await plugin.executeOrder(salon, "monitoring", true);
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(reads()).toBe(5);
+    expect(monitoring()).toBe(false);
+    expect(levels).toContain("warn");
+  });
+
+  it("follows the last order only", async () => {
+    answers["/api/homestatus"] = () => status("off");
+    await plugin.executeOrder(salon, "monitoring", true);
+    await vi.advanceTimersByTimeAsync(100);
+    await plugin.executeOrder(salon, "monitoring", false);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(reads()).toBe(2);
+    expect(levels).not.toContain("warn");
+  });
+
+  it("drops an answer older than the one already published", async () => {
+    let answerOld = (_: Response) => {};
+    const old = new Promise<Response>((resolve) => (answerOld = resolve));
+    const replies = [() => old, () => status("on")];
+    answers["/api/homestatus"] = () => replies.shift()!() as Response;
+    const poll = plugin.refresh!();
+    await vi.advanceTimersByTimeAsync(0);
+    await plugin.executeOrder(salon, "monitoring", true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(monitoring()).toBe(true);
+    answerOld(status("off"));
+    await poll;
+    expect(monitoring()).toBe(true);
+  });
+
+  it("stops reading once the plugin is stopped", async () => {
+    answers["/api/homestatus"] = () => status("off");
+    await plugin.executeOrder(salon, "monitoring", true);
+    await vi.advanceTimersByTimeAsync(0);
+    await plugin.stop();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(reads()).toBe(1);
+  });
+
+  it.each([
+    [{ code: 7, message: "Already on" }, false],
+    [{ code: 6, message: "Device unreachable" }, true],
+  ])("tells a refusal from a camera already in that state (%o)", async (error, refused) => {
+    answers["/api/setstate"] = () => json({ status: "ok", body: { errors: [{ id: "m-npc", ...error }] } });
+    const order = plugin.executeOrder(salon, "monitoring", true);
+    await (refused ? expect(order).rejects.toThrow("Device unreachable") : expect(order).resolves.toBeUndefined());
+  });
+});
+
 describe("detections", () => {
   /** Netatmo answers with the events of the whole home, whatever the camera asked for. */
   let events: unknown[];

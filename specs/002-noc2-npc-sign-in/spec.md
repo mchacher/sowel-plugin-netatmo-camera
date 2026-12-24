@@ -50,6 +50,8 @@ Two `NOC2` (firmware 2003000) and one `NPC` (firmware 1999002).
 - **R10** A detection goes to the camera that made it. `getevents` is asked for one camera with `device_id`, but its answer covers the whole home, so each event is matched on its `module_id`, as pyatmo does. An event without a `module_id` is ignored. (1.1.1: on the first real installation with three cameras, all of them showed the same detection at the same instant. The raw answer was not captured.)
 - **R11** The first read after a start only notes the events already there. Sowel dates a value from its arrival, so an old detection would look like it just happened. A detection made while the plugin is stopped is therefore not reported.
 - **R12** The poll alarm is raised, and the status turns to `error`, only after 10 minutes of failures in a row and at least two polls. One success ends the run. The time counts, not the number of polls, because the interval is a setting. An expired or revoked sign-in follows the same rule. (1.1.2: Netatmo answered 503 for a single poll several times an hour, and each one raised and closed an alarm.)
+- **R13** Once Netatmo accepts an order, the plugin reads the cameras at once, then after 1, 2, 4 and 8 s more, and stops as soon as the state is the one asked. A newer order on the same camera ends the wait of the previous one. An answer older than the one already published is dropped. The log says how long it took. (1.1.3: the state came with the next poll, up to 60 s later, and people pressed again. Home Assistant shows the state asked as soon as Netatmo accepts it; here only a state that was read is shown.)
+- **R14** A per-module error in the answer to an order makes the order fail with Netatmo's message, except code 7 (the camera is already in that state).
 
 ## Acceptance criteria
 
@@ -60,7 +62,9 @@ Two `NOC2` (firmware 2003000) and one `NPC` (firmware 1999002).
 - [x] AC5 A refused sign-in keeps the previous token (tests).
 - [x] AC6 A plugin set up with 1.0.0 starts without a redirect address (tests).
 - [x] AC7 On a real installation: sign in from Sowel, three cameras with a picture (2026-12-24).
-- [ ] AC8 On a real `NOC2`: monitoring and floodlight orders.
+- [ ] AC8 On a real `NOC2`: monitoring order (done 2026-12-24) and floodlight order.
 - [x] AC9 With several cameras, a detection shows on its own camera only, and none is replayed at start (tests).
 - [ ] AC10 The same on a real installation.
 - [x] AC11 A short outage raises no alarm; one longer than 10 minutes raises one alarm, closed at the first success (tests).
+- [x] AC12 The state is read right after an order, again while it lags, and the last order wins (tests).
+- [ ] AC13 On a real installation: the state follows an order within a few seconds.

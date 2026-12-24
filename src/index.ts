@@ -169,6 +169,9 @@ const MIN_POLL_INTERVAL_S = 30;
 // Netatmo answers 503 now and then and recovers by the next poll. Measured in
 // time and not in polls, because the polling interval is a user setting.
 const POLL_ALARM_AFTER_MS = 10 * 60_000;
+// After an order, the state is read at once, then again after each of these
+// waits until it shows what was asked (R13).
+const ORDER_READ_WAITS_MS = [0, 1_000, 2_000, 4_000, 8_000];
 const POLL_ALARM_ID = `poll-fail:${INTEGRATION_ID}`;
 // Local-vs-relay URL freshness is re-checked on its own, faster cycle,
 // decoupled from the main state/events poll (spec 001, 2026-08-04 finding:
@@ -283,10 +286,9 @@ class NetatmoBridge {
    * JSON body (unlike the other endpoints below, which are form-encoded),
    * and the `home: { id, modules: [...] }` wrapper is required for
    * `monitoring` too, not just `floodlight`/`siren_status`. A per-module
-   * `body.errors` entry (e.g. `{ code: 7, message: "Already on" }`) is
-   * Netatmo's idempotency feedback, not a failure — top-level `status`
-   * stays `"ok"` and HTTP 200 either way, so this only throws on a real
-   * transport/HTTP failure. */
+   * `body.errors` entry comes with HTTP 200 and a top-level `status: "ok"`.
+   * Code 7 (`"Already on"`) is not a failure; any other entry is a refusal
+   * and throws (R14). */
   async setState(homeId: string, moduleId: string, patch: Record<string, unknown>): Promise<void> {
     if (this.accessToken && this.tokenExpiresAt > 0 && Date.now() > this.tokenExpiresAt - 60_000) {
       await this.doRefreshToken();
@@ -306,9 +308,8 @@ class NetatmoBridge {
     const data = (await res.json()) as {
       body?: { errors?: { id: string; command: string; code: number; message: string }[] };
     };
-    if (data.body?.errors?.length) {
-      this.logger.debug({ errors: data.body.errors, moduleId }, "setstate: per-module notice (non-fatal)");
-    }
+    const refusal = data.body?.errors?.find((e) => e.code !== 7);
+    if (refusal) throw new Error(`Netatmo refused the order: ${refusal.message} (code ${refusal.code})`);
   }
 
   /** Netatmo's `getevents` returns recent events of the whole home, not
@@ -508,6 +509,12 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
   private urlRefreshInterval: ReturnType<typeof setInterval> | null = null;
   private lastPollAt: string | null = null;
   private polling = false;
+  // `homestatus` reads are numbered: an answer older than the one already
+  // published is dropped, or a slow poll would undo what an order just read.
+  private statusAsked = 0;
+  private statusPublished = 0;
+  /** Last order per camera and key: a newer one ends the wait of the previous. */
+  private orderWaits = new Map<string, symbol>();
   /** The current run of failed polls, null when the last one succeeded. */
   private failing: { since: number; count: number } | null = null;
   private alarmRaised = false;
@@ -707,14 +714,54 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
 
     switch (orderKey) {
       case "monitoring":
-        await this.bridge.setState(this.homeId, moduleId, { monitoring: value ? "on" : "off" });
+        await this.sendOrder(moduleId, { monitoring: value ? "on" : "off" });
         return;
       case "light_mode":
-        await this.bridge.setState(this.homeId, moduleId, { floodlight: value });
+        await this.sendOrder(moduleId, { floodlight: value as NetatmoModuleStatus["floodlight"] });
         return;
       default:
         throw new Error(`Unknown order: ${orderKey}`);
     }
+  }
+
+  private async sendOrder(
+    moduleId: string,
+    patch: Pick<NetatmoModuleStatus, "monitoring"> | Pick<NetatmoModuleStatus, "floodlight">,
+  ): Promise<void> {
+    await this.bridge!.setState(this.homeId, moduleId, patch);
+    // Not awaited: Netatmo took the order, the caller need not wait for the camera.
+    void this.readUntilApplied(moduleId, patch);
+  }
+
+  /** Reads the cameras until one shows what an order asked, so that Sowel does
+   * not wait for the next poll to say so (R13). Never throws. */
+  private async readUntilApplied(moduleId: string, patch: Partial<NetatmoModuleStatus>): Promise<void> {
+    const bridge = this.bridge;
+    const [key, wanted] = Object.entries(patch)[0] as [keyof NetatmoModuleStatus, unknown];
+    const waitKey = `${moduleId}:${key}`;
+    const wait = Symbol(waitKey);
+    this.orderWaits.set(waitKey, wait);
+    const current = () => this.bridge === bridge && this.orderWaits.get(waitKey) === wait;
+    const sentAt = Date.now();
+
+    for (const [i, ms] of ORDER_READ_WAITS_MS.entries()) {
+      if (ms > 0) await new Promise((resolve) => setTimeout(resolve, ms));
+      if (!current()) return;
+      try {
+        const modules = await this.pollCameraStatus();
+        if (!current()) return;
+        if (modules.find((m) => m.id === moduleId)?.[key] === wanted) {
+          this.orderWaits.delete(waitKey);
+          this.logger.info({ moduleId, key, wanted, afterMs: Date.now() - sentAt, reads: i + 1 }, "Order applied");
+          return;
+        }
+      } catch (err) {
+        this.logger.debug({ err } as Record<string, unknown>, "Camera state read failed after an order");
+      }
+    }
+    if (!current()) return;
+    this.orderWaits.delete(waitKey);
+    this.logger.warn({ moduleId, key, wanted, afterMs: Date.now() - sentAt }, "Order accepted but not applied yet");
   }
 
   async refresh(): Promise<void> {
@@ -815,28 +862,33 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
     this.deviceManager.removeStaleDevices(INTEGRATION_ID, activeIds);
   }
 
-  private async pollCameraStatus(): Promise<void> {
+  /** Publishes the state of the cameras, and returns what Netatmo answered. */
+  private async pollCameraStatus(): Promise<NetatmoModuleStatus[]> {
+    const asked = ++this.statusAsked;
     const status = await this.bridge!.getHomeStatus(this.homeId);
     const modules = status.body.home.modules;
+    if (asked < this.statusPublished) return modules;
+    this.statusPublished = asked;
 
-    for (const mod of modules) {
-      if (!isSupportedCameraType(mod.type)) continue;
-      const friendlyName = [...this.cameraModuleIds.entries()].find(([, id]) => id === mod.id)?.[0];
-      if (!friendlyName) continue;
-
-      const payload: Record<string, unknown> = {};
-      if (mod.monitoring !== undefined) payload.monitoring = mod.monitoring === "on";
-      if (mod.floodlight !== undefined) payload.light_mode = mod.floodlight;
-
-      if (mod.vpn_url) {
-        this.cameraVpnUrls.set(mod.id, { type: mod.type, vpnUrl: mod.vpn_url });
-        Object.assign(payload, await this.mediaUrls(mod.type, mod.vpn_url));
-      }
-
-      if (Object.keys(payload).length > 0) {
-        this.deviceManager.updateDeviceData(INTEGRATION_ID, friendlyName, payload);
-      }
+    const cameras = modules.flatMap((mod) => {
+      if (!isSupportedCameraType(mod.type)) return [];
+      const name = [...this.cameraModuleIds.entries()].find(([, id]) => id === mod.id)?.[0];
+      return name ? [{ mod, name }] : [];
+    });
+    // The states first, all at once: the media addresses below can take
+    // seconds, and a newer read may publish in the meantime.
+    for (const { mod, name } of cameras) {
+      const state: Record<string, unknown> = {};
+      if (mod.monitoring !== undefined) state.monitoring = mod.monitoring === "on";
+      if (mod.floodlight !== undefined) state.light_mode = mod.floodlight;
+      if (Object.keys(state).length > 0) this.deviceManager.updateDeviceData(INTEGRATION_ID, name, state);
     }
+    for (const { mod, name } of cameras) {
+      if (!mod.vpn_url) continue;
+      this.cameraVpnUrls.set(mod.id, { type: mod.type, vpnUrl: mod.vpn_url });
+      this.deviceManager.updateDeviceData(INTEGRATION_ID, name, await this.mediaUrls(mod.type, mod.vpn_url));
+    }
+    return modules;
   }
 
   private async pollEvents(): Promise<void> {

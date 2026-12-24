@@ -2,12 +2,12 @@
   "id": "netatmo_camera",
   "type": "integration",
   "name": "Netatmo Camera",
-  "version": "1.0.0",
-  "description": "Netatmo Security cameras (Presence) — snapshot, live view, monitoring, spot light, detections",
+  "version": "1.1.0",
+  "description": "Netatmo Security cameras: Presence, Outdoor Camera Original, Indoor Camera Advance. Snapshot, monitoring, spot light, detections, live view on the Presence",
   "icon": "Camera",
-  "repo": "alpitux/sowel-plugin-netatmo-camera",
+  "repo": "mchacher/sowel-plugin-netatmo-camera",
   "author": "alpitux",
-  "sowelVersion": ">=1.31.0",
+  "sowelVersion": ">=1.102.0",
   "settings": [
     {
       "key": "client_id",
@@ -23,11 +23,18 @@
       "required": true
     },
     {
-      "key": "refresh_token",
-      "label": "Refresh Token",
-      "type": "password",
+      "key": "redirect_uri",
+      "label": "Redirect URI",
+      "type": "text",
       "required": true,
-      "placeholder": "From Netatmo Token Generator"
+      "placeholder": "http://your-sowel-address/api/v1/plugins/netatmo_camera/oauth/callback"
+    },
+    {
+      "key": "refresh_token",
+      "label": "Refresh Token (filled in when you connect)",
+      "type": "password",
+      "required": false,
+      "placeholder": "Leave empty"
     },
     {
       "key": "polling_interval",

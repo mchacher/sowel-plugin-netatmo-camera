@@ -2,9 +2,9 @@
  * Sowel Plugin: Netatmo Camera
  *
  * Binds Netatmo Security cameras into Sowel's `camera` equipment type
- * (spec 133, mchacher/sowel). v1 supports the Presence (`NOC`) only — see
- * specs/001-netatmo-camera-plugin/spec.md for why the Indoor Camera
- * Advance (`NPC`) is deferred.
+ * (spec 133, mchacher/sowel): Presence (`NOC`), Outdoor Camera Original
+ * (`NOC2`) and Indoor Camera Advance (`NPC`). The last two have no live view,
+ * see specs/002-noc2-npc-sign-in/spec.md.
  *
  * Auth mirrors sowel-plugin-legrand-energy's proven bridge pattern (same
  * Netatmo OAuth server, client_id/client_secret/refresh_token), but with
@@ -14,7 +14,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isSupportedCameraType, capabilitiesFor } from "./capability-map.js";
-import { newEvents, type NetatmoEvent } from "./event-dedup.js";
+import { detectionsOf, newEvents, type NetatmoTopEvent } from "./event-dedup.js";
 
 // ============================================================
 // Local type definitions (mirrors src/shared/plugin-api.ts + related)
@@ -109,6 +109,8 @@ interface IntegrationPlugin {
   executeOrder(device: Device, orderKey: string, value: unknown): Promise<void>;
   refresh?(): Promise<void>;
   getPollingInfo?(): { lastPollAt: string; intervalMs: number } | null;
+  getOAuthUrl?(): string | null;
+  handleOAuthCallback?(code: string): Promise<void>;
 }
 
 // ============================================================
@@ -145,20 +147,6 @@ interface NetatmoModuleStatus {
   alim_status?: number;
 }
 
-interface NetatmoSubevent {
-  id: string;
-  type: string;
-  time: number;
-}
-
-interface NetatmoTopEvent {
-  id: string;
-  type: string;
-  time: number;
-  module_id?: string;
-  subevents?: NetatmoSubevent[];
-}
-
 // ============================================================
 // Constants
 // ============================================================
@@ -167,6 +155,14 @@ const INTEGRATION_ID = "netatmo_camera";
 const SETTINGS_PREFIX = `integration.${INTEGRATION_ID}.`;
 const BASE_URL = "https://api.netatmo.com";
 const REQUEST_TIMEOUT_MS = 15_000;
+// What each supported model needs. The `cameraextnoc2` scopes are absent from
+// the developer portal's token generator, which is why the plugin signs in
+// through Netatmo's page (spec 002). Unknown names are refused as a whole.
+const OAUTH_SCOPES = ["camera", "presence", "camerapro", "cameraextnoc2"].flatMap((family) => [
+  `read_${family}`,
+  `write_${family}`,
+  `access_${family}`,
+]);
 const REFRESH_MARGIN_S = 300;
 const DEFAULT_POLL_INTERVAL_S = 60;
 const MIN_POLL_INTERVAL_S = 30;
@@ -189,10 +185,12 @@ function mapCameraToDiscovered(mod: NetatmoModule): DiscoveredDevice {
 
   const data: DiscoveredDevice["data"] = [
     { key: "snapshot_url", type: "text", category: "camera_snapshot_url" },
-    { key: "stream_url", type: "text", category: "camera_stream_url", unit: "hls" },
     { key: "monitoring", type: "boolean", category: "camera_monitoring" },
     { key: "detection", type: "text", category: "camera_detection" },
   ];
+  if (caps.hasHls) {
+    data.push({ key: "stream_url", type: "text", category: "camera_stream_url", unit: "hls" });
+  }
   const orders: DiscoveredDevice["orders"] = [
     { key: "monitoring", type: "boolean", category: "set_camera_monitoring" },
   ];
@@ -415,7 +413,9 @@ class NetatmoBridge {
           accessToken?: string;
           expiresAt?: number;
         };
-        if (saved.refreshToken) this.refreshToken = saved.refreshToken;
+        // The settings hold the reference: a file left by an earlier sign-in
+        // must not bring its token back (spec 002, R5).
+        if (saved.refreshToken !== this.refreshToken) return;
         if (saved.accessToken && saved.expiresAt && saved.expiresAt > Date.now()) {
           this.accessToken = saved.accessToken;
           this.tokenExpiresAt = saved.expiresAt;
@@ -437,7 +437,10 @@ class NetatmoBridge {
           accessToken: this.accessToken,
           expiresAt: this.tokenExpiresAt,
         }),
+        { mode: 0o600 },
       );
+      // `mode` only applies to a file being created.
+      fs.chmodSync(this.tokenFilePath, 0o600);
     } catch (err) {
       this.logger.error({ err } as Record<string, unknown>, "Failed to persist tokens");
     }
@@ -511,7 +514,7 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
   // vpn_url per module id, captured on each full poll — lets the faster
   // URL-refresh cycle re-check local reachability without calling
   // homestatus again.
-  private cameraVpnUrls = new Map<string, string>();
+  private cameraVpnUrls = new Map<string, { type: string; vpnUrl: string }>();
 
   constructor(deps: PluginDeps) {
     this.logger = deps.logger;
@@ -529,9 +532,9 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
 
   isConfigured(): boolean {
     return (
-      this.getSetting("client_id") !== undefined &&
-      this.getSetting("client_secret") !== undefined &&
-      this.getSetting("refresh_token") !== undefined
+      Boolean(this.getSetting("client_id")) &&
+      Boolean(this.getSetting("client_secret")) &&
+      Boolean(this.getSetting("refresh_token"))
     );
   }
 
@@ -540,11 +543,18 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
       { key: "client_id", label: "Client ID", type: "text", required: true, placeholder: "From dev.netatmo.com" },
       { key: "client_secret", label: "Client Secret", type: "password", required: true },
       {
-        key: "refresh_token",
-        label: "Refresh Token",
-        type: "password",
+        key: "redirect_uri",
+        label: "Redirect URI",
+        type: "text",
         required: true,
-        placeholder: "From Netatmo Token Generator",
+        placeholder: "http://your-sowel-address/api/v1/plugins/netatmo_camera/oauth/callback",
+      },
+      {
+        key: "refresh_token",
+        label: "Refresh Token (filled in when you connect)",
+        type: "password",
+        required: false,
+        placeholder: "Leave empty",
       },
       {
         key: "polling_interval",
@@ -631,6 +641,55 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
     this.status = "disconnected";
     this.eventBus.emit({ type: "system.integration.disconnected", integrationId: this.id });
     this.logger.info("Netatmo Camera stopped");
+  }
+
+  getOAuthUrl(): string | null {
+    const clientId = this.getSetting("client_id");
+    const redirectUri = this.getSetting("redirect_uri");
+    if (!clientId || !redirectUri) return null;
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      scope: OAUTH_SCOPES.join(" "),
+      response_type: "code",
+    });
+    return `${BASE_URL}/oauth2/authorize?${params.toString()}`;
+  }
+
+  async handleOAuthCallback(code: string): Promise<void> {
+    const clientId = this.getSetting("client_id");
+    const clientSecret = this.getSetting("client_secret");
+    const redirectUri = this.getSetting("redirect_uri");
+    if (!clientId || !clientSecret || !redirectUri) {
+      throw new Error("Fill in the client ID, client secret and redirect URI first");
+    }
+
+    const res = await fetch(`${BASE_URL}/oauth2/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        client_id: clientId,
+        client_secret: clientSecret,
+        code,
+        redirect_uri: redirectUri,
+        scope: OAUTH_SCOPES.join(" "),
+      }).toString(),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      this.logger.warn({ status: res.status }, "Netatmo refused the sign-in");
+      throw new Error(
+        `Netatmo refused the sign-in (${res.status}): check the client secret and the redirect URI`,
+      );
+    }
+    const tokens = (await res.json()) as NetatmoTokenResponse;
+    this.settingsManager.set(`${SETTINGS_PREFIX}refresh_token`, tokens.refresh_token);
+    this.logger.info("Signed in to Netatmo");
+
+    this.cancelRetry();
+    this.retryCount = 0;
+    await this.start();
   }
 
   async executeOrder(device: Device, orderKey: string, value: unknown): Promise<void> {
@@ -739,11 +798,8 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
       if (mod.floodlight !== undefined) payload.light_mode = mod.floodlight;
 
       if (mod.vpn_url) {
-        this.cameraVpnUrls.set(mod.id, mod.vpn_url);
-        const localUrl = await this.bridge!.pingLocal(mod.vpn_url);
-        const base = localUrl ?? mod.vpn_url;
-        payload.snapshot_url = `${base}/live/snapshot_720.jpg`;
-        payload.stream_url = `${base}/live/files/high/index.m3u8`;
+        this.cameraVpnUrls.set(mod.id, { type: mod.type, vpnUrl: mod.vpn_url });
+        Object.assign(payload, await this.mediaUrls(mod.type, mod.vpn_url));
       }
 
       if (Object.keys(payload).length > 0) {
@@ -759,11 +815,15 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
       // empty, so everything currently returned fires once as a batch of
       // camera_detection updates. Acceptable: matches spec 001's "no
       // replay beyond what's needed to not miss anything".
-      const topEvents = await this.bridge!.getEvents(this.homeId, moduleId);
+      let topEvents: NetatmoTopEvent[];
+      try {
+        topEvents = await this.bridge!.getEvents(this.homeId, moduleId);
+      } catch (err) {
+        this.logger.warn({ err, camera: friendlyName }, "Event poll failed for a camera");
+        continue;
+      }
 
-      const flat: NetatmoEvent[] = topEvents.flatMap((e) =>
-        (e.subevents ?? []).map((s) => ({ id: s.id, type: s.type, time: s.time })),
-      );
+      const flat = detectionsOf(topEvents);
 
       const seen = this.seenEventIds.get(moduleId) ?? new Set<string>();
       const fresh = newEvents(flat, seen);
@@ -835,15 +895,25 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
   private async refreshLocalUrls(): Promise<void> {
     if (!this.bridge) return;
     for (const [friendlyName, moduleId] of this.cameraModuleIds) {
-      const vpnUrl = this.cameraVpnUrls.get(moduleId);
-      if (!vpnUrl) continue;
-      const localUrl = await this.bridge.pingLocal(vpnUrl);
-      const base = localUrl ?? vpnUrl;
-      this.deviceManager.updateDeviceData(INTEGRATION_ID, friendlyName, {
-        snapshot_url: `${base}/live/snapshot_720.jpg`,
-        stream_url: `${base}/live/files/high/index.m3u8`,
-      });
+      const known = this.cameraVpnUrls.get(moduleId);
+      // Only the relay serves these models: nothing to check again.
+      if (!known || !capabilitiesFor(known.type).hasHls) continue;
+      this.deviceManager.updateDeviceData(
+        INTEGRATION_ID,
+        friendlyName,
+        await this.mediaUrls(known.type, known.vpnUrl),
+      );
     }
+  }
+
+  /** The addresses Sowel fetches the camera's media from. */
+  private async mediaUrls(type: string, vpnUrl: string): Promise<Record<string, string>> {
+    if (!capabilitiesFor(type).hasHls) return { snapshot_url: `${vpnUrl}/live/snapshot_720.jpg` };
+    const base = (await this.bridge?.pingLocal(vpnUrl)) ?? vpnUrl;
+    return {
+      snapshot_url: `${base}/live/snapshot_720.jpg`,
+      stream_url: `${base}/live/files/high/index.m3u8`,
+    };
   }
 
   private getSetting(key: string): string | undefined {

@@ -1,12 +1,12 @@
 {
   "name": "sowel-plugin-netatmo-camera",
-  "version": "1.0.0",
-  "description": "Sowel plugin: Netatmo Security cameras (Presence)",
+  "version": "1.1.0",
+  "description": "Sowel plugin: Netatmo Security cameras",
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
-    "build": "tsc",
-    "dev": "tsc --watch",
+    "build": "tsc -p tsconfig.build.json",
+    "dev": "tsc -p tsconfig.build.json --watch",
     "test": "vitest run"
   },
   "devDependencies": {

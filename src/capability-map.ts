@@ -1,33 +1,36 @@
 /**
- * Device-type → capability mapping (spec 001).
- *
- * v1 only handles the Presence (`NOC`). Written so a future `NPC` (Indoor
- * Camera Advance) case is additive — see spec 001 Non-Goals for why it's
- * not included yet (undiscoverable via the API today, live view needs
- * WebRTC which the Sowel-side media-proxy doesn't support).
+ * Device type to capability mapping (specs 001 and 002).
  */
 
 export interface CameraCapabilities {
   hasFloodlight: boolean;
   hasSiren: boolean;
+  /**
+   * Live view over HLS, and media served on the LAN. The newer models stream
+   * in WebRTC only, and answer a local ping without serving their snapshot.
+   */
+  hasHls: boolean;
 }
 
-const PRESENCE_TYPE = "NOC";
+const CAPABILITIES: Record<string, CameraCapabilities> = {
+  // Presence. hasSiren confirmed FALSE live (2026-08-04): Netatmo's setstate
+  // rejects `siren_status` on a real Presence with a 400, "should NOT have
+  // additional properties ['siren_status']". pyatmo applies its SirenMixin to
+  // NOC generically; trust the live API response over the library.
+  NOC: { hasFloodlight: true, hasSiren: false, hasHls: true },
+  // Outdoor Camera Original. Its siren order was never tried (spec 002).
+  NOC2: { hasFloodlight: true, hasSiren: false, hasHls: false },
+  // Indoor Camera Advance.
+  NPC: { hasFloodlight: false, hasSiren: false, hasHls: false },
+};
 
 /** Camera module types this plugin discovers and binds as Sowel devices. */
 export function isSupportedCameraType(type: string): boolean {
-  return type === PRESENCE_TYPE;
+  return Object.hasOwn(CAPABILITIES, type);
 }
 
 export function capabilitiesFor(type: string): CameraCapabilities {
-  if (type === PRESENCE_TYPE) {
-    // hasSiren confirmed FALSE live (2026-08-04): Netatmo's setstate
-    // rejects `siren_status` on Romain's real Presence with a 400 —
-    // "should NOT have additional properties ['siren_status']". Community
-    // references (pyatmo's SirenMixin) apply it to NOC generically, but
-    // that doesn't hold for this actual unit/firmware — trust the live
-    // API response over the library.
-    return { hasFloodlight: true, hasSiren: false };
-  }
-  return { hasFloodlight: false, hasSiren: false };
+  return isSupportedCameraType(type)
+    ? CAPABILITIES[type]
+    : { hasFloodlight: false, hasSiren: false, hasHls: false };
 }

@@ -23,3 +23,21 @@ export function newEvents<T extends NetatmoEvent>(
 ): T[] {
   return events.filter((e) => !seenIds.has(e.id)).sort((a, b) => a.time - b.time);
 }
+
+/** Types Netatmo gives a detection, as opposed to a connection or SD card event. */
+const DETECTION_TYPES = new Set(["human", "person", "animal", "vehicle", "movement"]);
+
+export interface NetatmoTopEvent extends NetatmoEvent {
+  subevents?: NetatmoEvent[];
+}
+
+/**
+ * The detections of an event list. The outdoor models group them as subevents;
+ * an indoor event carries its own type (spec 002, R7).
+ */
+export function detectionsOf(events: readonly NetatmoTopEvent[]): NetatmoEvent[] {
+  return events.flatMap((e) => {
+    if (e.subevents?.length) return e.subevents.map(({ id, type, time }) => ({ id, type, time }));
+    return DETECTION_TYPES.has(e.type) ? [{ id: e.id, type: e.type, time: e.time }] : [];
+  });
+}

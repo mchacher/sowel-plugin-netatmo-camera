@@ -2,30 +2,25 @@ import { describe, it, expect } from "vitest";
 import { isSupportedCameraType, capabilitiesFor } from "./capability-map.js";
 
 describe("isSupportedCameraType", () => {
-  it("supports the Presence (NOC)", () => {
-    expect(isSupportedCameraType("NOC")).toBe(true);
+  it.each(["NOC", "NOC2", "NPC"])("supports %s", (type) => {
+    expect(isSupportedCameraType(type)).toBe(true);
   });
 
-  it("does not support the Indoor Camera Advance (NPC) — out of scope for v1", () => {
-    expect(isSupportedCameraType("NPC")).toBe(false);
-  });
-
-  it("does not support the Doorbell (NDB) — never in scope", () => {
-    expect(isSupportedCameraType("NDB")).toBe(false);
-  });
-
-  it("does not support unknown types", () => {
-    expect(isSupportedCameraType("NACamera")).toBe(false);
+  it.each(["NDB", "NACamera", "NAMain", "toString"])("does not support %s", (type) => {
+    expect(isSupportedCameraType(type)).toBe(false);
   });
 });
 
 describe("capabilitiesFor", () => {
-  it("gives the Presence floodlight, but not siren — confirmed live, Netatmo rejects siren_status with a 400 on Romain's unit", () => {
-    expect(capabilitiesFor("NOC")).toEqual({ hasFloodlight: true, hasSiren: false });
+  it("gives the Presence its floodlight and live view, and no siren (refused live with a 400)", () => {
+    expect(capabilitiesFor("NOC")).toEqual({ hasFloodlight: true, hasSiren: false, hasHls: true });
   });
 
-  it("gives unsupported/unknown types neither", () => {
-    expect(capabilitiesFor("NPC")).toEqual({ hasFloodlight: false, hasSiren: false });
-    expect(capabilitiesFor("NDB")).toEqual({ hasFloodlight: false, hasSiren: false });
+  it("gives the Outdoor Camera Original a floodlight, without live view", () => {
+    expect(capabilitiesFor("NOC2")).toEqual({ hasFloodlight: true, hasSiren: false, hasHls: false });
+  });
+
+  it.each(["NPC", "NDB"])("gives %s none of them", (type) => {
+    expect(capabilitiesFor(type)).toEqual({ hasFloodlight: false, hasSiren: false, hasHls: false });
   });
 });

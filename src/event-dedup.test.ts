@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { newEvents } from "./event-dedup.js";
+import { detectionsOf, newEvents } from "./event-dedup.js";
 
 describe("newEvents", () => {
   it("returns everything when nothing has been seen yet", () => {
@@ -34,5 +34,24 @@ describe("newEvents", () => {
 
   it("handles an empty events list", () => {
     expect(newEvents([], new Set(["a"]))).toEqual([]);
+  });
+});
+
+describe("detectionsOf", () => {
+  it("reads the subevents of an outdoor event, not the event itself", () => {
+    const events = [
+      { id: "top", type: "outdoor", time: 9, subevents: [{ id: "a", type: "human", time: 10 }] },
+    ];
+    expect(detectionsOf(events)).toEqual([{ id: "a", type: "human", time: 10 }]);
+  });
+
+  it("reads an indoor event that carries its own type", () => {
+    expect(detectionsOf([{ id: "b", type: "movement", time: 11 }])).toEqual([
+      { id: "b", type: "movement", time: 11 },
+    ]);
+  });
+
+  it("leaves out what is not a detection", () => {
+    expect(detectionsOf([{ id: "c", type: "disconnection", time: 12, subevents: [] }])).toEqual([]);
   });
 });

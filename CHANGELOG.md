@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.0 (unreleased)
+## 1.2.0 (2026-12-24)
 
 - Far fewer calls to Netatmo: about 55 an hour whatever the number of cameras, against 300 with three cameras. From 1 March 2027 Netatmo allows 100 an hour per user.
 - Detections are read every 90 seconds (60 before), the state of the cameras about every 5 minutes, their list every hour. After an order from Sowel the state is still read at once. A change made in the Netatmo app can take about 5 minutes to show.

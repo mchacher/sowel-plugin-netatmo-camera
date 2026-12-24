@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.2 (2026-12-24)
+
+- A short outage at Netatmo no longer sends a notification. The alarm is raised, and the plugin shown in error, only when Netatmo has not answered for 10 minutes.
+
 ## 1.1.1 (2026-12-24)
 
 - With several cameras, a detection now shows on the camera that made it. Every camera used to show the detections of the whole home.

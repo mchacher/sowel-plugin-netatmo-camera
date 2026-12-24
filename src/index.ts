@@ -166,6 +166,10 @@ const OAUTH_SCOPES = ["camera", "presence", "camerapro", "cameraextnoc2"].flatMa
 const REFRESH_MARGIN_S = 300;
 const DEFAULT_POLL_INTERVAL_S = 60;
 const MIN_POLL_INTERVAL_S = 30;
+// Netatmo answers 503 now and then and recovers by the next poll. Measured in
+// time and not in polls, because the polling interval is a user setting.
+const POLL_ALARM_AFTER_MS = 10 * 60_000;
+const POLL_ALARM_ID = `poll-fail:${INTEGRATION_ID}`;
 // Local-vs-relay URL freshness is re-checked on its own, faster cycle,
 // decoupled from the main state/events poll (spec 001, 2026-08-04 finding:
 // Romain's local network path to the camera is intermittently unreachable
@@ -504,7 +508,9 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
   private urlRefreshInterval: ReturnType<typeof setInterval> | null = null;
   private lastPollAt: string | null = null;
   private polling = false;
-  private pollFailed = false;
+  /** The current run of failed polls, null when the last one succeeded. */
+  private failing: { since: number; count: number } | null = null;
+  private alarmRaised = false;
   private retryTimeout: ReturnType<typeof setTimeout> | null = null;
   private retryCount = 0;
   private dataDir: string;
@@ -527,7 +533,7 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
 
   getStatus(): IntegrationStatus {
     if (!this.isConfigured()) return "not_configured";
-    if (this.status === "connected" && this.pollFailed) return "error";
+    if (this.status === "connected" && this.alarmRaised) return "error";
     return this.status;
   }
 
@@ -570,6 +576,7 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
 
   async start(options?: { pollOffset?: number }): Promise<void> {
     this.stopPolling();
+    this.failing = null;
     if (this.bridge) {
       this.bridge.disconnect();
       this.bridge = null;
@@ -725,7 +732,8 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
   // ============================================================
 
   private async poll(): Promise<void> {
-    if (this.polling || !this.bridge) return;
+    const bridge = this.bridge;
+    if (this.polling || !bridge) return;
     this.polling = true;
 
     try {
@@ -739,30 +747,51 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
         this.logger.warn({ err } as Record<string, unknown>, "Event poll failed"),
       );
 
-      if (this.pollFailed) {
-        this.pollFailed = false;
-        this.eventBus.emit({
-          type: "system.alarm.resolved",
-          alarmId: `poll-fail:${INTEGRATION_ID}`,
-          source: "Netatmo Camera",
-          message: "Communication rétablie",
-        });
-      }
+      this.onPollSuccess();
     } catch (err) {
-      this.logger.error({ err } as Record<string, unknown>, "Camera poll cycle failed");
-      if (!this.pollFailed) {
-        this.pollFailed = true;
-        this.eventBus.emit({
-          type: "system.alarm.raised",
-          alarmId: `poll-fail:${INTEGRATION_ID}`,
-          level: "error",
-          source: "Netatmo Camera",
-          message: `Poll en échec : ${err instanceof Error ? err.message : String(err)}`,
-        });
-      }
+      // A poll cut short by a stop or a restart says nothing about Netatmo.
+      if (this.bridge === bridge) this.onPollFailure(err);
     } finally {
       this.polling = false;
     }
+  }
+
+  private onPollSuccess(): void {
+    this.failing = null;
+    if (!this.alarmRaised) return;
+    this.alarmRaised = false;
+    this.eventBus.emit({
+      type: "system.alarm.resolved",
+      alarmId: POLL_ALARM_ID,
+      source: "Netatmo Camera",
+      message: "Communication rétablie",
+    });
+  }
+
+  /** Raises the alarm once per outage. An alarm still open when the plugin is
+   * restarted stays open until a poll succeeds; Sowel closes it on unload. */
+  private onPollFailure(err: unknown): void {
+    const now = Date.now();
+    this.failing ??= { since: now, count: 0 };
+    this.failing.count++;
+
+    // Two failures at least: with a long interval, the first one proves nothing.
+    const lasting = this.failing.count >= 2 && now - this.failing.since >= POLL_ALARM_AFTER_MS;
+    if (!this.alarmRaised && !lasting) {
+      this.logger.warn({ err } as Record<string, unknown>, "Camera poll failed, trying again at the next one");
+      return;
+    }
+
+    this.logger.error({ err } as Record<string, unknown>, "Camera poll cycle failed");
+    if (this.alarmRaised) return;
+    this.alarmRaised = true;
+    this.eventBus.emit({
+      type: "system.alarm.raised",
+      alarmId: POLL_ALARM_ID,
+      level: "error",
+      source: "Netatmo Camera",
+      message: `Poll en échec : ${err instanceof Error ? err.message : String(err)}`,
+    });
   }
 
   private async discoverCameras(): Promise<void> {

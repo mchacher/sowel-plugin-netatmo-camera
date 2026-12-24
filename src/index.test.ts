@@ -25,6 +25,8 @@ let settings: Map<string, string>;
 let discovered: Map<string, Discovered>;
 let data: Map<string, Record<string, unknown>>;
 let logged: unknown[][];
+let levels: string[];
+let emitted: { type: string; alarmId?: string }[];
 let requests: { url: string; body: string }[];
 /** Overrides the default answer of a path. */
 let answers: Record<string, (body: string) => Response>;
@@ -71,15 +73,28 @@ beforeEach(() => {
   discovered = new Map();
   data = new Map();
   logged = [];
+  levels = [];
+  emitted = [];
   requests = [];
   answers = {};
   vi.stubGlobal("fetch", vi.fn(fakeNetatmo));
 
-  const log = (...args: unknown[]) => void logged.push(args);
-  const logger = { info: log, warn: log, error: log, debug: log, child: () => logger };
+  const log =
+    (level: string) =>
+    (...args: unknown[]) => {
+      logged.push(args);
+      levels.push(level);
+    };
+  const logger = {
+    info: log("info"),
+    warn: log("warn"),
+    error: log("error"),
+    debug: log("debug"),
+    child: () => logger,
+  };
   plugin = createPlugin({
     logger,
-    eventBus: { emit: () => {} },
+    eventBus: { emit: (event) => void emitted.push(event as { type: string }) },
     settingsManager: { get: (k) => settings.get(k), set: (k, v) => void settings.set(k, v) },
     deviceManager: {
       upsertFromDiscovery: (_i, _s, d) => void discovered.set(d.friendlyName, d),
@@ -208,6 +223,155 @@ describe("detections", () => {
     await plugin.refresh?.();
     expect(data.get("Portail")).not.toHaveProperty("detection");
     expect(data.get("Salon")).toMatchObject({ detection: "movement" });
+  });
+});
+
+describe("poll alarm", () => {
+  const MIN = 60_000;
+  const down = (status = 503) =>
+    void (answers["/api/homesdata"] = () => json({ error: { code: 27 } }, status));
+  const up = () => void delete answers["/api/homesdata"];
+  const alarms = () =>
+    emitted.filter((e) => e.type.startsWith("system.alarm.")).map((e) => `${e.type} ${e.alarmId}`);
+  const RAISED = "system.alarm.raised poll-fail:netatmo_camera";
+  const RESOLVED = "system.alarm.resolved poll-fail:netatmo_camera";
+
+  /** Lets the time pass poll by poll, each one ending before the next. */
+  const pass = async (minutes: number) => {
+    for (let i = 0; i < minutes; i++) {
+      await vi.advanceTimersByTimeAsync(MIN);
+      await settle();
+    }
+  };
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  beforeEach(() => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+    });
+  });
+  afterEach(() => void vi.useRealTimers());
+
+  it("says nothing of a single failed poll", async () => {
+    await plugin.start();
+    down();
+    await pass(1);
+    expect(plugin.getStatus()).toBe("connected");
+    expect(levels).toContain("warn");
+    expect(levels).not.toContain("error");
+    up();
+    await pass(1);
+    expect(plugin.getStatus()).toBe("connected");
+    expect(alarms()).toEqual([]);
+  });
+
+  it("raises one alarm after 10 minutes of failures, and resolves it once", async () => {
+    await plugin.start();
+    down();
+    await pass(10); // the first failure is at minute 1, so 9 minutes of them
+    expect(alarms()).toEqual([]);
+    expect(plugin.getStatus()).toBe("connected");
+
+    await pass(1);
+    expect(alarms()).toEqual([RAISED]);
+    expect(plugin.getStatus()).toBe("error");
+
+    await pass(15);
+    expect(alarms()).toEqual([RAISED]);
+
+    up();
+    await pass(3);
+    expect(alarms()).toEqual([RAISED, RESOLVED]);
+    expect(plugin.getStatus()).toBe("connected");
+  });
+
+  it("emits nothing when Netatmo comes back before 10 minutes", async () => {
+    await plugin.start();
+    down();
+    await pass(9);
+    up();
+    await pass(2);
+    expect(alarms()).toEqual([]);
+  });
+
+  it("starts counting again after a success", async () => {
+    await plugin.start();
+    down();
+    await pass(9);
+    up();
+    await pass(1);
+    down();
+    await pass(10);
+    expect(alarms()).toEqual([]);
+    await pass(1);
+    expect(alarms()).toEqual([RAISED]);
+  });
+
+  it("is not raised early by repeated manual refreshes", async () => {
+    await plugin.start();
+    down();
+    for (let i = 0; i < 30; i++) await plugin.refresh?.();
+    await pass(9);
+    for (let i = 0; i < 30; i++) await plugin.refresh?.();
+    expect(alarms()).toEqual([]);
+    expect(plugin.getStatus()).toBe("connected");
+  });
+
+  it("needs two failures when the interval is longer than 10 minutes", async () => {
+    settings.set(`${PREFIX}polling_interval`, "1800");
+    await plugin.start();
+    down();
+    await pass(59);
+    expect(alarms()).toEqual([]);
+    await pass(1);
+    expect(alarms()).toEqual([RAISED]);
+  });
+
+  it("treats a refused access like any other failure", async () => {
+    await plugin.start();
+    down(403);
+    await pass(10);
+    expect(alarms()).toEqual([]);
+    await pass(1);
+    expect(alarms()).toEqual([RAISED]);
+  });
+
+  it("does not carry a run of failures over a restart", async () => {
+    await plugin.start();
+    down();
+    await pass(10);
+    await plugin.stop();
+    up();
+    await plugin.start();
+    down();
+    await pass(10);
+    expect(alarms()).toEqual([]);
+  });
+
+  it("closes an open alarm at the first good poll after a restart", async () => {
+    await plugin.start();
+    down();
+    await pass(11);
+    await plugin.stop();
+    await plugin.start(); // still down: the plugin tries to start again by itself
+    expect(alarms()).toEqual([RAISED]);
+    up();
+    await pass(1);
+    expect(alarms()).toEqual([RAISED, RESOLVED]);
+    expect(plugin.getStatus()).toBe("connected");
+  });
+
+  it("ignores a poll that fails because the plugin was stopped", async () => {
+    await plugin.start();
+    let refuse = (_: Error) => {};
+    vi.stubGlobal("fetch", () => new Promise((_, reject) => (refuse = reject)));
+    const poll = plugin.refresh?.();
+    await plugin.stop();
+    refuse(new Error("cut"));
+    const before = levels.length;
+    await poll;
+    expect(levels).toHaveLength(before);
+    expect(alarms()).toEqual([]);
   });
 });
 

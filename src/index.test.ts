@@ -145,13 +145,67 @@ describe("cameras", () => {
       home: { id: "home", modules: [{ id: "m-npc", monitoring: "on" }] },
     });
   });
+});
+
+describe("detections", () => {
+  /** Netatmo answers with the events of the whole home, whatever the camera asked for. */
+  let events: unknown[];
+  const outdoor = (id: string, module_id: string, type: string, time: number) => ({
+    id: `top-${id}`,
+    type: "outdoor",
+    time,
+    module_id,
+    subevents: [{ id, type, time }],
+  });
+
+  beforeEach(() => {
+    events = [];
+    answers["/api/getevents"] = () => json({ body: { home: { events } } });
+  });
+
+  it("gives a detection to the camera that made it, and to no other", async () => {
+    await plugin.start();
+    events = [
+      outdoor("a", "m-noc2", "animal", 10),
+      { id: "b", type: "movement", time: 11, module_id: "m-npc" },
+    ];
+    await plugin.refresh?.();
+    expect(data.get("Garage")).toMatchObject({ detection: "animal" });
+    expect(data.get("Salon")).toMatchObject({ detection: "movement" });
+    expect(data.get("Portail")).not.toHaveProperty("detection");
+  });
+
+  it("does not present the detections made before the start as new", async () => {
+    events = [outdoor("old", "m-noc2", "animal", 10)];
+    await plugin.start();
+    await plugin.refresh?.();
+    expect(data.get("Garage")).not.toHaveProperty("detection");
+
+    events = [outdoor("new", "m-noc2", "human", 20), ...events];
+    await plugin.refresh?.();
+    expect(data.get("Garage")).toMatchObject({ detection: "human" });
+  });
+
+  it("does not report what happened while it was stopped", async () => {
+    await plugin.start();
+    await plugin.stop();
+    events = [outdoor("missed", "m-noc2", "animal", 10)];
+    await plugin.start();
+    await plugin.refresh?.();
+    expect(data.get("Garage")).not.toHaveProperty("detection");
+  });
 
   it("keeps reading the other cameras when events are refused for one", async () => {
     answers["/api/getevents"] = (body) =>
       new URLSearchParams(body).get("device_id") === "m-noc"
         ? json({ error: { code: 13 } }, 403)
-        : json({ body: { home: { events: [{ id: "e", type: "movement", time: 5 }] } } });
+        : json({ body: { home: { events } } });
     await plugin.start();
+    events = [
+      outdoor("a", "m-noc", "human", 5),
+      { id: "b", type: "movement", time: 5, module_id: "m-npc" },
+    ];
+    await plugin.refresh?.();
     expect(data.get("Portail")).not.toHaveProperty("detection");
     expect(data.get("Salon")).toMatchObject({ detection: "movement" });
   });

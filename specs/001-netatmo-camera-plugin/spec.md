@@ -307,7 +307,7 @@ symptom; every remaining client-side hypothesis exhausted:**
    - Calls `getevents` (or paginated `geteventsuntil`), diffs against the
      last-seen event id/timestamp per camera, emits new `camera_detection`
      data updates for genuinely new events only (no replay on plugin
-     restart beyond what's needed to not miss anything).
+     restart; the exact rule is R11 of spec 002).
 3. `executeOrder` implements `set_camera_monitoring` and — for Presence
    devices only — `set_camera_light_mode`.
 4. Settings schema: `client_id`, `client_secret` (from the new dev.netatmo.com

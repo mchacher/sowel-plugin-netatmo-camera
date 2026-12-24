@@ -307,7 +307,8 @@ class NetatmoBridge {
     }
   }
 
-  /** Netatmo's `getevents` returns the most recent events for the device,
+  /** Netatmo's `getevents` returns recent events of the whole home, not
+   * only of `device_id`, so the caller keeps those of its camera. There is
    * no server-side "since" filter (unlike `geteventsuntil`'s `event_id`
    * cursor) — de-duplication against previously-seen ids happens
    * client-side in the caller via `newEvents()`. */
@@ -607,6 +608,7 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
       this.homeId = homes[0].id;
       this.logger.info({ homeId: this.homeId, homeName: homes[0].name }, "Using Netatmo home");
 
+      this.seenEventIds.clear();
       await this.poll();
 
       const offset = options?.pollOffset ?? 0;
@@ -810,11 +812,6 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
 
   private async pollEvents(): Promise<void> {
     for (const [friendlyName, moduleId] of this.cameraModuleIds) {
-      // Netatmo returns "whatever it considers recent" here, no window we
-      // control — on the very first poll after plugin (re)start, `seen` is
-      // empty, so everything currently returned fires once as a batch of
-      // camera_detection updates. Acceptable: matches spec 001's "no
-      // replay beyond what's needed to not miss anything".
       let topEvents: NetatmoTopEvent[];
       try {
         topEvents = await this.bridge!.getEvents(this.homeId, moduleId);
@@ -823,9 +820,16 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
         continue;
       }
 
-      const flat = detectionsOf(topEvents);
+      const flat = detectionsOf(topEvents, moduleId);
 
-      const seen = this.seenEventIds.get(moduleId) ?? new Set<string>();
+      // Sowel dates a value from its arrival, so a detection made before the
+      // first read would look like it just happened, and could trigger a
+      // recipe. The first read only notes what is already there (spec 002, R11).
+      const seen = this.seenEventIds.get(moduleId);
+      if (!seen) {
+        this.seenEventIds.set(moduleId, new Set(flat.map((e) => e.id)));
+        continue;
+      }
       const fresh = newEvents(flat, seen);
 
       for (const event of fresh) {
@@ -839,8 +843,6 @@ class NetatmoCameraPlugin implements IntegrationPlugin {
         seen.clear();
         for (const e of sorted.slice(0, 200)) seen.add(e.id);
       }
-
-      this.seenEventIds.set(moduleId, seen);
     }
   }
 

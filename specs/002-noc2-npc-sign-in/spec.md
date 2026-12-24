@@ -47,6 +47,8 @@ Two `NOC2` (firmware 2003000) and one `NPC` (firmware 1999002).
 - **R7** A detection is read from the event's subevents, or from the event itself when it has none and its type is a detection. The second form is what the indoor models are documented to send; it was not observed.
 - **R8** An event request refused for one camera is logged and does not stop the others.
 - **R9** No media address, token or code is logged. A `vpn_url` gives the picture to anyone who has it.
+- **R10** A detection goes to the camera that made it. `getevents` is asked for one camera with `device_id`, but its answer covers the whole home, so each event is matched on its `module_id`, as pyatmo does. An event without a `module_id` is ignored. (1.1.1: on the first real installation with three cameras, all of them showed the same detection at the same instant. The raw answer was not captured.)
+- **R11** The first read after a start only notes the events already there. Sowel dates a value from its arrival, so an old detection would look like it just happened. A detection made while the plugin is stopped is therefore not reported.
 
 ## Acceptance criteria
 
@@ -56,5 +58,7 @@ Two `NOC2` (firmware 2003000) and one `NPC` (firmware 1999002).
 - [x] AC4 The sign-in address carries the scopes, and the callback stores the token and starts the plugin (tests).
 - [x] AC5 A refused sign-in keeps the previous token (tests).
 - [x] AC6 A plugin set up with 1.0.0 starts without a redirect address (tests).
-- [ ] AC7 On a real installation: sign in from Sowel, three cameras with a picture.
+- [x] AC7 On a real installation: sign in from Sowel, three cameras with a picture (2026-12-24).
 - [ ] AC8 On a real `NOC2`: monitoring and floodlight orders.
+- [x] AC9 With several cameras, a detection shows on its own camera only, and none is replayed at start (tests).
+- [ ] AC10 The same on a real installation.

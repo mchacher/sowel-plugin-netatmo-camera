@@ -28,15 +28,19 @@ export function newEvents<T extends NetatmoEvent>(
 const DETECTION_TYPES = new Set(["human", "person", "animal", "vehicle", "movement"]);
 
 export interface NetatmoTopEvent extends NetatmoEvent {
+  /** The camera that made the event. */
+  module_id?: string;
   subevents?: NetatmoEvent[];
 }
 
 /**
- * The detections of an event list. The outdoor models group them as subevents;
- * an indoor event carries its own type (spec 002, R7).
+ * The detections one camera made, out of the events of the whole home
+ * (spec 002, R10). The outdoor models group them as subevents; an indoor event
+ * carries its own type (spec 002, R7).
  */
-export function detectionsOf(events: readonly NetatmoTopEvent[]): NetatmoEvent[] {
+export function detectionsOf(events: readonly NetatmoTopEvent[], moduleId: string): NetatmoEvent[] {
   return events.flatMap((e) => {
+    if (e.module_id !== moduleId) return [];
     if (e.subevents?.length) return e.subevents.map(({ id, type, time }) => ({ id, type, time }));
     return DETECTION_TYPES.has(e.type) ? [{ id: e.id, type: e.type, time: e.time }] : [];
   });

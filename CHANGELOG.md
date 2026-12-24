@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.1 (unreleased)
+## 1.1.1 (2026-12-24)
 
 - With several cameras, a detection now shows on the camera that made it. Every camera used to show the detections of the whole home.
 - Detections made before the plugin starts are no longer presented as new.

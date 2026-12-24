@@ -40,18 +40,23 @@ describe("newEvents", () => {
 describe("detectionsOf", () => {
   it("reads the subevents of an outdoor event, not the event itself", () => {
     const events = [
-      { id: "top", type: "outdoor", time: 9, subevents: [{ id: "a", type: "human", time: 10 }] },
+      { id: "top", type: "outdoor", time: 9, module_id: "cam", subevents: [{ id: "a", type: "human", time: 10 }] },
     ];
-    expect(detectionsOf(events)).toEqual([{ id: "a", type: "human", time: 10 }]);
+    expect(detectionsOf(events, "cam")).toEqual([{ id: "a", type: "human", time: 10 }]);
   });
 
   it("reads an indoor event that carries its own type", () => {
-    expect(detectionsOf([{ id: "b", type: "movement", time: 11 }])).toEqual([
+    expect(detectionsOf([{ id: "b", type: "movement", time: 11, module_id: "cam" }], "cam")).toEqual([
       { id: "b", type: "movement", time: 11 },
     ]);
   });
 
   it("leaves out what is not a detection", () => {
-    expect(detectionsOf([{ id: "c", type: "disconnection", time: 12, subevents: [] }])).toEqual([]);
+    expect(detectionsOf([{ id: "c", type: "disconnection", time: 12, module_id: "cam", subevents: [] }], "cam")).toEqual([]);
+  });
+
+  it("leaves out the events of another camera, or of none", () => {
+    const event = { id: "d", type: "movement", time: 13 };
+    expect(detectionsOf([{ ...event, module_id: "other" }, event], "cam")).toEqual([]);
   });
 });
